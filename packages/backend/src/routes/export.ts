@@ -55,8 +55,22 @@ export const exportRoutes: FastifyPluginAsync = async (fastify) => {
         },
       },
       schema: {
-        params: AddressParamsSchema,
-        querystring: ExportQuerySchema,
+        params: {
+          type: 'object',
+          required: ['address'],
+          properties: {
+            address: { type: 'string' },
+          },
+        },
+        querystring: {
+          type: 'object',
+          required: ['type'],
+          properties: {
+            type: { type: 'string', enum: ['csv', 'json'] },
+            startDate: { type: 'string' },
+            endDate: { type: 'string' },
+          },
+        },
       },
     },
     async (request, reply) => {

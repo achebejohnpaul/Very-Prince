@@ -1,9 +1,15 @@
 import { z } from 'zod';
 import dotenv from 'dotenv';
-import { join, resolve } from 'path';
+import { join, resolve, dirname } from 'path';
+import { fileURLToPath } from 'url';
 import process from 'node:process';
 
-dotenv.config({ path: join(__dirname, '../../.env') });
+// ESM-compatible __dirname (works in Node 16+ and Node 24)
+const _dirname = typeof __dirname !== 'undefined'
+  ? __dirname
+  : dirname(fileURLToPath(import.meta.url));
+
+dotenv.config({ path: join(_dirname, '../../.env') });
 
 const booleanFromEnv = z.preprocess((value) => {
   if (typeof value !== "string") {

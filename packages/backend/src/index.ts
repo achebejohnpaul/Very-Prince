@@ -3,21 +3,28 @@
  * @description Fastify server entry point for the Very-prince backend.
  *
  * This file is responsible for:
- *  1. Creating the Fastify instance with sensible defaults.
- *  2. Registering plugins (CORS, Helmet, etc.).
- *  3. Mounting route plugins under versioned prefixes.
- *  4. Starting the HTTP server.
+ *  1. Bootstrapping OpenTelemetry BEFORE any other imports (instrumentation
+ *     must patch Node internals at process startup).
+ *  2. Creating the Fastify instance with sensible defaults.
+ *  3. Registering plugins (CORS, Helmet, etc.).
+ *  4. Mounting route plugins under versioned prefixes.
+ *  5. Starting the HTTP server.
  *
  * ## Architecture
  *
  * ```
  * index.ts (bootstrap)
+ *   └─ tracing.ts (OTel SDK init — must run first)
  *   └─ routes/contract.ts (route plugin)
  *       └─ controllers/contractController.ts (business logic)
  *           └─ services/stellarService.ts (Stellar SDK + Soroban RPC)
  *               └─ config/env.ts (environment)
  * ```
  */
+
+// ⚠️  TRACING MUST BE INITIALISED BEFORE ANY OTHER IMPORT so that the
+//    auto-instrumentations can patch Node.js http, Fastify and Prisma.
+import { initTracing, shutdownTracing } from './tracing.js';
 
 import Fastify from 'fastify';
 import cors from '@fastify/cors';
@@ -39,6 +46,7 @@ import { apiKeyRoutes } from './routes/apiKeys.js';
 import { exportRoutes } from './routes/export.js';
 import { analyticsRoutes } from './routes/analytics.js';
 import { rateLimitRoutes } from './routes/rateLimit.js';
+import { observabilityRoutes } from './routes/observability.js';
 import { indexerService } from './services/indexerService.js';
 import { notificationController } from './controllers/notificationController.js';
 import { configureTRPC } from './trpc/server.js';
@@ -60,6 +68,10 @@ if (process.env.NODE_ENV === 'production' && process.env.SENTRY_DSN) {
     profilesSampleRate: 1.0,
   });
 }
+
+// Initialise OpenTelemetry before the Fastify server is constructed so that
+// auto-instrumentations can intercept http and Fastify module loading.
+await initTracing();
 
 const server = Fastify({
   logger: {
@@ -133,6 +145,7 @@ await server.register(exportRoutes, { prefix: '/api/export' });
 await server.register(analyticsRoutes, { prefix: '/api/v1/analytics' });
 await server.register(rateLimitRoutes, { prefix: '/api/v1' });
 await server.register(diagnosticRoutes, { prefix: '/api/v1' });
+await server.register(observabilityRoutes, { prefix: '/api/v1' });
 
 await configureTRPC(server);
 
@@ -224,6 +237,7 @@ try {
     await webhookWorker.stop();
     evictionEngine.destroy();
     uwsApp.close();
+    await shutdownTracing();
     server.close(() => {
       server.log.info('Server closed');
       process.exit(0);
