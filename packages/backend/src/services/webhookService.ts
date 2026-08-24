@@ -16,6 +16,7 @@ import {
 import { bullRedisConnection } from "./cache.js";
 import { logger } from "../utils/logger.js";
 import { calculateSignature as hmacCalculateSignature } from "../utils/signatureVerify.js";
+import { withSpan, SpanStatusCode } from "../tracing.js";
 
 export type { WebhookJobData } from "../schemas/webhookJobSchemas.js";
 
@@ -107,6 +108,11 @@ export class WebhookService {
 
   /**
    * Dispatches a webhook asynchronously using BullMQ or SQS.
+   * Wrapped in an OTel span so queue latency and failures are visible in traces.
+   *
+   * Malformed payloads are caught by the Zod schema parse and re-thrown so the
+   * span is marked ERROR before propagating up (acceptance criterion #2).
+   *
    * @param organizationId The organization to notify.
    * @param event The event name.
    * @param data The payload data.
@@ -116,50 +122,69 @@ export class WebhookService {
     event: string,
     data: WebhookEventData,
   ) {
-    const config = await webhookRepository.getConfig(organizationId);
-    if (!config || !config.url) {
-      logger.debug(
-        { organizationId, event },
-        "Skipping webhook dispatch, no webhook configured",
-      );
-      return;
-    }
+    return withSpan(
+      'webhook.queue',
+      async (span) => {
+        span.setAttributes({
+          'webhook.organization_id': organizationId,
+          'webhook.event': event,
+          'webhook.queue_provider': WEBHOOK_QUEUE_PROVIDER,
+        });
 
-    const jobData = webhookJobDataSchema.parse({
-      organizationId,
-      event,
-      data,
-    });
-
-    try {
-      if (WEBHOOK_QUEUE_PROVIDER === "sqs") {
-        await this.enqueueSqsWebhook(jobData);
-      } else {
-        if (!this.webhookQueue) {
-          throw new Error("BullMQ webhook queue is not initialized");
+        const config = await webhookRepository.getConfig(organizationId);
+        if (!config || !config.url) {
+          logger.debug(
+            { organizationId, event },
+            "Skipping webhook dispatch, no webhook configured",
+          );
+          span.addEvent('webhook.skipped', { reason: 'no_config' });
+          return;
         }
 
-        await this.webhookQueue.add(`webhook:${event}:${organizationId}`, {
-          ...jobData,
-        });
-      }
+        span.setAttribute('webhook.target_url', config.url);
 
-      logger.info(
-        { organizationId, event, provider: WEBHOOK_QUEUE_PROVIDER },
-        "Webhook queued for dispatch",
-      );
-    } catch (error) {
-      logger.error(
-        {
-          err: error,
+        // Zod parse — throws ZodError on malformed input; span will be marked ERROR
+        const jobData = webhookJobDataSchema.parse({
           organizationId,
           event,
-          provider: WEBHOOK_QUEUE_PROVIDER,
-        },
-        "Failed to queue webhook for dispatch",
-      );
-      throw error;
-    }
+          data,
+        });
+
+        const enqueueStart = Date.now();
+        try {
+          if (WEBHOOK_QUEUE_PROVIDER === "sqs") {
+            await this.enqueueSqsWebhook(jobData);
+            span.addEvent('webhook.enqueued', { provider: 'sqs' });
+          } else {
+            if (!this.webhookQueue) {
+              throw new Error("BullMQ webhook queue is not initialized");
+            }
+            await this.webhookQueue.add(`webhook:${event}:${organizationId}`, {
+              ...jobData,
+            });
+            span.addEvent('webhook.enqueued', { provider: 'bullmq' });
+          }
+
+          span.setAttribute('webhook.enqueue_duration_ms', Date.now() - enqueueStart);
+
+          logger.info(
+            { organizationId, event, provider: WEBHOOK_QUEUE_PROVIDER },
+            "Webhook queued for dispatch",
+          );
+        } catch (error) {
+          logger.error(
+            {
+              err: error,
+              organizationId,
+              event,
+              provider: WEBHOOK_QUEUE_PROVIDER,
+            },
+            "Failed to queue webhook for dispatch",
+          );
+          throw error;   // withSpan marks the span ERROR and records the exception
+        }
+      },
+    );
   }
 
   private async enqueueSqsWebhook(jobData: WebhookJobData): Promise<void> {
@@ -200,14 +225,25 @@ export class WebhookService {
     txHash: string,
     ledger: number,
   ) {
-    await this.queueWebhook(organizationId, "payout_claimed", {
-      maintainer,
-      amountStroops,
-      amountXlm: (Number(amountStroops) / 10_000_000).toFixed(7),
-      txHash,
-      ledger,
-      timestamp: new Date().toISOString(),
-    });
+    return withSpan(
+      'webhook.dispatchPayoutClaimed',
+      async (span) => {
+        span.setAttributes({
+          'payout.organization_id': organizationId,
+          'payout.maintainer': maintainer,
+          'payout.tx_hash': txHash,
+          'payout.ledger': ledger,
+        });
+        await this.queueWebhook(organizationId, "payout_claimed", {
+          maintainer,
+          amountStroops,
+          amountXlm: (Number(amountStroops) / 10_000_000).toFixed(7),
+          txHash,
+          ledger,
+          timestamp: new Date().toISOString(),
+        });
+      },
+    );
   }
 
   /**
@@ -215,17 +251,25 @@ export class WebhookService {
    * @param organizationId The ID of the organization.
    */
   async sendTestWebhook(organizationId: string) {
-    const config = await webhookRepository.getConfig(organizationId);
-    if (!config || !config.url) {
-      throw new Error("No webhook configuration found for this organization");
-    }
+    return withSpan(
+      'webhook.sendTest',
+      async (span) => {
+        span.setAttribute('webhook.organization_id', organizationId);
+        const config = await webhookRepository.getConfig(organizationId);
+        if (!config || !config.url) {
+          span.setStatus({ code: SpanStatusCode.ERROR, message: 'No webhook configuration found' });
+          throw new Error("No webhook configuration found for this organization");
+        }
 
-    await this.queueWebhook(organizationId, "test_event", {
-      message: "This is a test webhook from Very-prince.",
-      timestamp: new Date().toISOString(),
-    });
+        span.setAttribute('webhook.target_url', config.url);
+        await this.queueWebhook(organizationId, "test_event", {
+          message: "This is a test webhook from Very-prince.",
+          timestamp: new Date().toISOString(),
+        });
 
-    return { success: true, message: "Test webhook queued successfully" };
+        return { success: true, message: "Test webhook queued successfully" };
+      },
+    );
   }
 }
 

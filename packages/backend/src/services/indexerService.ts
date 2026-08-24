@@ -8,6 +8,7 @@ import { webhookService } from './webhookService.js';
 import { txHashFilter } from './txHashFilter.js';
 import { publishToStream } from './redisStreams.js';
 import { logger } from '../utils/logger.js';
+import { withSpan } from '../tracing.js';
 import {
   decodeSorobanEvent,
   parseContractEvent,
@@ -90,209 +91,227 @@ export class IndexerService {
   }
 
   private async syncBlockchainData(): Promise<void> {
-    logger.info('Starting blockchain data sync...');
+    return withSpan('indexer.syncBlockchainData', async (span) => {
+      logger.info('Starting blockchain data sync...');
 
-    if (!CONTRACT_ID) {
-      logger.warn('No CONTRACT_ID configured, skipping sync');
-      return;
-    }
-
-    const lastProcessedLedger = await this.getCursor();
-    logger.info({ fromLedger: lastProcessedLedger + 1 }, 'Indexing from ledger');
-
-    const eventsResponse = await stellarService.getEvents(lastProcessedLedger + 1);
-
-    if (eventsResponse.events && eventsResponse.events.length > 0) {
-      logger.info({ count: eventsResponse.events.length }, 'Processing new events');
-
-      for (let i = 0; i < eventsResponse.events.length; i++) {
-        const rawEvent = eventsResponse.events[i];
-        if (!rawEvent) continue;
-        try {
-          const decodedEvent = decodeSorobanEvent(rawEvent);
-          const contractEvent = parseContractEvent(decodedEvent);
-          if (!contractEvent) {
-            logger.warn({ eventName: decodedEvent.eventName }, 'Unknown event type, skipping');
-            continue;
-          }
-          const eventIndex = i;
-          logger.info({ eventName: contractEvent.eventName }, 'Processing event');
-          await this.handleContractEvent(contractEvent, eventIndex);
-        } catch (error) {
-          logger.error({ err: error }, 'Error processing event for SSE');
-        }
+      if (!CONTRACT_ID) {
+        logger.warn('No CONTRACT_ID configured, skipping sync');
+        span.addEvent('indexer.skipped', { reason: 'no_contract_id' });
+        return;
       }
 
-      const latestLedger = Math.max(...eventsResponse.events.map(e => e.ledger));
+      const lastProcessedLedger = await this.getCursor();
+      span.setAttribute('indexer.from_ledger', lastProcessedLedger + 1);
+      logger.info({ fromLedger: lastProcessedLedger + 1 }, 'Indexing from ledger');
 
-      await prisma.$transaction(async (tx) => {
-        await tx.indexerState.upsert({
-          where: { id: this.CURSOR_ID },
-          update: { lastProcessedLedger: latestLedger },
-          create: { id: this.CURSOR_ID, lastProcessedLedger: latestLedger },
+      const eventsResponse = await stellarService.getEvents(lastProcessedLedger + 1);
+      const eventCount = eventsResponse.events?.length ?? 0;
+      span.setAttribute('indexer.events_fetched', eventCount);
+
+      if (eventsResponse.events && eventsResponse.events.length > 0) {
+        logger.info({ count: eventCount }, 'Processing new events');
+
+        let processed = 0;
+        let errors = 0;
+
+        for (let i = 0; i < eventsResponse.events.length; i++) {
+          const rawEvent = eventsResponse.events[i];
+          if (!rawEvent) continue;
+          try {
+            const decodedEvent = decodeSorobanEvent(rawEvent);
+            const contractEvent = parseContractEvent(decodedEvent);
+            if (!contractEvent) {
+              logger.warn({ eventName: decodedEvent.eventName }, 'Unknown event type, skipping');
+              continue;
+            }
+            const eventIndex = i;
+            logger.info({ eventName: contractEvent.eventName }, 'Processing event');
+            await this.handleContractEvent(contractEvent, eventIndex);
+            processed++;
+          } catch (error) {
+            errors++;
+            logger.error({ err: error }, 'Error processing event for SSE');
+          }
+        }
+
+        span.setAttributes({
+          'indexer.events_processed': processed,
+          'indexer.events_errors': errors,
         });
-      });
 
-      logger.info({ latestLedger }, 'Successfully processed events up to ledger');
-    } else {
-      logger.info('No new events found');
-    }
+        const latestLedger = Math.max(...eventsResponse.events.map(e => e.ledger));
 
-    logger.info('Blockchain data sync completed successfully');
+        await prisma.$transaction(async (tx) => {
+          await tx.indexerState.upsert({
+            where: { id: this.CURSOR_ID },
+            update: { lastProcessedLedger: latestLedger },
+            create: { id: this.CURSOR_ID, lastProcessedLedger: latestLedger },
+          });
+        });
+
+        span.setAttribute('indexer.latest_ledger', latestLedger);
+        logger.info({ latestLedger }, 'Successfully processed events up to ledger');
+      } else {
+        span.addEvent('indexer.no_new_events');
+        logger.info('No new events found');
+      }
+
+      logger.info('Blockchain data sync completed successfully');
+    });
   }
 
   private async handleContractEvent(event: ContractEvent, eventIndex: number): Promise<void> {
-    const createdAt = new Date(event.ledgerClosedAt);
-
-    // ── HLL replay-attack filter ──────────────────────────────────────────────
-    // Check before any SSE emission, webhook dispatch, stream publish, or DB write.
-    // The filter is probabilistic: confirmed positives are dropped immediately;
-    // false positives are verified against the DB and allowed through.
-    const { isDuplicate, decidedBy } = await txHashFilter.check(event.txHash, eventIndex, createdAt);
-    if (isDuplicate) {
-      logger.debug(
-        { txHash: event.txHash, eventIndex, eventName: event.eventName, decidedBy },
-        '[IndexerService] Duplicate event suppressed by HLL filter',
-      );
-      return;
-    }
-
-    // ── Redis Streams push (live path) ────────────────────────────────────────
-    // Publish to the central stream BEFORE DB persistence so connected clients
-    // see the mutation instantly even under slow transaction commits. If the
-    // stream is unavailable, `publishToStream` degrades to the local event bus.
-    void publishToStream(event, eventIndex);
-    // Log filter metrics periodically for observability (every 500 events).
-    if (txHashFilter.getMetrics().totalChecked % 500 === 0) {
-      logger.info(txHashFilter.getMetrics(), '[TxHashFilter] metrics snapshot');
-    }
-    // ─────────────────────────────────────────────────────────────────────────
-
-    let walletAddress = '';
-    let volumeUSD = BigInt(0);
-
-    switch (event.eventName) {
-      case 'PayoutAllocated': {
-        const payoutEvent = event as PayoutAllocatedEvent;
-        walletAddress = payoutEvent.maintainer;
-        volumeUSD = BigInt(payoutEvent.amount);
-        emitSSEEvent('payout_allocated', {
-          orgId: payoutEvent.orgId,
-          maintainer: payoutEvent.maintainer,
-          amountStroops: payoutEvent.amount,
-          amountXlm: stroopsToXlm(payoutEvent.amount),
-          ledger: payoutEvent.ledger,
-          txHash: payoutEvent.txHash,
+    return withSpan(
+      `indexer.handleEvent.${event.eventName}`,
+      async (span) => {
+        span.setAttributes({
+          'event.name': event.eventName,
+          'event.tx_hash': event.txHash,
+          'event.ledger': event.ledger,
+          'event.index': eventIndex,
         });
-        await prisma.payoutEvent.create({
-          data: {
-            orgId: payoutEvent.orgId,
-            maintainer: payoutEvent.maintainer,
-            amountStroops: BigInt(payoutEvent.amount),
-            amountXlm: stroopsToXlm(payoutEvent.amount),
-            ledger: payoutEvent.ledger,
-            txHash: payoutEvent.txHash,
-            createdAt,
-          }
-        });
-        break;
-      }
-      case 'PayoutClaimed': {
-        const claimEvent = event as PayoutClaimedEvent;
-        walletAddress = claimEvent.maintainer;
-        volumeUSD = BigInt(claimEvent.amount);
-        emitSSEEvent('payout_claimed', {
-          maintainer: claimEvent.maintainer,
-          amountStroops: claimEvent.amount,
-          amountXlm: stroopsToXlm(claimEvent.amount),
-          ledger: claimEvent.ledger,
-          txHash: claimEvent.txHash,
-        });
-        const maintainer = await prisma.maintainer.findUnique({ where: { address: claimEvent.maintainer } });
-        if (maintainer) {
-          await webhookService.dispatchPayoutClaimed(maintainer.orgId, claimEvent.maintainer, claimEvent.amount, claimEvent.txHash, claimEvent.ledger);
+
+        const createdAt = new Date(event.ledgerClosedAt);
+
+        // ── HLL replay-attack filter ──────────────────────────────────────────────
+        const { isDuplicate, decidedBy } = await txHashFilter.check(event.txHash, eventIndex, createdAt);
+        if (isDuplicate) {
+          logger.debug(
+            { txHash: event.txHash, eventIndex, eventName: event.eventName, decidedBy },
+            '[IndexerService] Duplicate event suppressed by HLL filter',
+          );
+          span.addEvent('event.duplicate_suppressed', { decidedBy });
+          return;
         }
-        break;
-      }
-      case 'OrgFunded': {
-        const fundEvent = event as OrgFundedEvent;
-        walletAddress = fundEvent.from;
-        volumeUSD = BigInt(fundEvent.amount);
 
-        // Emit SSE for real-time UI updates
-        emitSSEEvent('funds_deposited', {
-          orgId: fundEvent.orgId,
-          from: fundEvent.from,
-          amountStroops: fundEvent.amount,
-          amountXlm: stroopsToXlm(fundEvent.amount),
-          ledger: fundEvent.ledger,
-          txHash: fundEvent.txHash,
-        });
+        // ── Redis Streams push (live path) ────────────────────────────────────────
+        void publishToStream(event, eventIndex);
+        if (txHashFilter.getMetrics().totalChecked % 500 === 0) {
+          logger.info(txHashFilter.getMetrics(), '[TxHashFilter] metrics snapshot');
+        }
 
-        // Persist to DB for optimized SQL aggregation (avoids N+1 Stellar RPC calls)
-        // Uses upsert via createMany skipDuplicates for idempotency on the
-        // unique constraint (txHash, orgId, createdAt).
-        await prisma.fundingEvent.createMany({
-          data: [
-            {
+        let walletAddress = '';
+        let volumeUSD = BigInt(0);
+
+        switch (event.eventName) {
+          case 'PayoutAllocated': {
+            const payoutEvent = event as PayoutAllocatedEvent;
+            walletAddress = payoutEvent.maintainer;
+            volumeUSD = BigInt(payoutEvent.amount);
+            span.setAttributes({ 'event.org_id': payoutEvent.orgId, 'event.maintainer': payoutEvent.maintainer });
+            emitSSEEvent('payout_allocated', {
+              orgId: payoutEvent.orgId,
+              maintainer: payoutEvent.maintainer,
+              amountStroops: payoutEvent.amount,
+              amountXlm: stroopsToXlm(payoutEvent.amount),
+              ledger: payoutEvent.ledger,
+              txHash: payoutEvent.txHash,
+            });
+            await prisma.payoutEvent.create({
+              data: {
+                orgId: payoutEvent.orgId,
+                maintainer: payoutEvent.maintainer,
+                amountStroops: BigInt(payoutEvent.amount),
+                amountXlm: stroopsToXlm(payoutEvent.amount),
+                ledger: payoutEvent.ledger,
+                txHash: payoutEvent.txHash,
+                createdAt,
+              }
+            });
+            break;
+          }
+          case 'PayoutClaimed': {
+            const claimEvent = event as PayoutClaimedEvent;
+            walletAddress = claimEvent.maintainer;
+            volumeUSD = BigInt(claimEvent.amount);
+            span.setAttribute('event.maintainer', claimEvent.maintainer);
+            emitSSEEvent('payout_claimed', {
+              maintainer: claimEvent.maintainer,
+              amountStroops: claimEvent.amount,
+              amountXlm: stroopsToXlm(claimEvent.amount),
+              ledger: claimEvent.ledger,
+              txHash: claimEvent.txHash,
+            });
+            const maintainer = await prisma.maintainer.findUnique({ where: { address: claimEvent.maintainer } });
+            if (maintainer) {
+              await webhookService.dispatchPayoutClaimed(maintainer.orgId, claimEvent.maintainer, claimEvent.amount, claimEvent.txHash, claimEvent.ledger);
+            }
+            break;
+          }
+          case 'OrgFunded': {
+            const fundEvent = event as OrgFundedEvent;
+            walletAddress = fundEvent.from;
+            volumeUSD = BigInt(fundEvent.amount);
+            span.setAttributes({ 'event.org_id': fundEvent.orgId, 'event.from': fundEvent.from });
+            emitSSEEvent('funds_deposited', {
               orgId: fundEvent.orgId,
               from: fundEvent.from,
-              amountStroops: BigInt(fundEvent.amount),
+              amountStroops: fundEvent.amount,
               amountXlm: stroopsToXlm(fundEvent.amount),
               ledger: fundEvent.ledger,
               txHash: fundEvent.txHash,
-              createdAt,
-            },
-          ],
-          skipDuplicates: true,
-        });
-        void invalidateOnFundingEvent(fundEvent.orgId);
-        break;
-      }
-      case 'OrgRegistered': {
-        walletAddress = event.orgId;
-        emitSSEEvent('org_registered', { orgId: event.orgId, ledger: event.ledger, txHash: event.txHash });
-        break;
-      }
-      case 'MaintainerAdded': {
-        const maintainerEvent = event as MaintainerAddedEvent;
-        walletAddress = maintainerEvent.maintainer;
-        emitSSEEvent('maintainer_added', { orgId: maintainerEvent.orgId, maintainer: maintainerEvent.maintainer, ledger: maintainerEvent.ledger, txHash: maintainerEvent.txHash });
-        await prisma.maintainer.upsert({
-          where: { address: maintainerEvent.maintainer },
-          update: { orgId: maintainerEvent.orgId },
-          create: { address: maintainerEvent.maintainer, orgId: maintainerEvent.orgId }
-        });
-        break;
-      }
-      case 'ProtocolPaused': {
-        walletAddress = event.protocolAdmin;
-        emitSSEEvent('protocol_paused', { protocolAdmin: event.protocolAdmin, ledger: event.ledger, txHash: event.txHash });
-        break;
-      }
-      case 'ProtocolUnpaused': {
-        walletAddress = event.protocolAdmin;
-        emitSSEEvent('protocol_unpaused', { protocolAdmin: event.protocolAdmin, ledger: event.ledger, txHash: event.txHash });
-        break;
-      }
-      case 'Initialized': {
-        walletAddress = event.protocolAdmin;
-        emitSSEEvent('contract_initialized', { token: event.token, protocolAdmin: event.protocolAdmin, ledger: event.ledger, txHash: event.txHash });
-        break;
-      }
-      case 'ContractUpgraded': {
-        walletAddress = event.protocolAdmin;
-        emitSSEEvent('contract_upgraded', { protocolAdmin: event.protocolAdmin, newWasmHash: event.newWasmHash, ledger: event.ledger, txHash: event.txHash });
-        break;
-      }
-    }
+            });
+            await prisma.fundingEvent.createMany({
+              data: [{
+                orgId: fundEvent.orgId,
+                from: fundEvent.from,
+                amountStroops: BigInt(fundEvent.amount),
+                amountXlm: stroopsToXlm(fundEvent.amount),
+                ledger: fundEvent.ledger,
+                txHash: fundEvent.txHash,
+                createdAt,
+              }],
+              skipDuplicates: true,
+            });
+            void invalidateOnFundingEvent(fundEvent.orgId);
+            break;
+          }
+          case 'OrgRegistered': {
+            walletAddress = event.orgId;
+            emitSSEEvent('org_registered', { orgId: event.orgId, ledger: event.ledger, txHash: event.txHash });
+            break;
+          }
+          case 'MaintainerAdded': {
+            const maintainerEvent = event as MaintainerAddedEvent;
+            walletAddress = maintainerEvent.maintainer;
+            emitSSEEvent('maintainer_added', { orgId: maintainerEvent.orgId, maintainer: maintainerEvent.maintainer, ledger: maintainerEvent.ledger, txHash: maintainerEvent.txHash });
+            await prisma.maintainer.upsert({
+              where: { address: maintainerEvent.maintainer },
+              update: { orgId: maintainerEvent.orgId },
+              create: { address: maintainerEvent.maintainer, orgId: maintainerEvent.orgId }
+            });
+            break;
+          }
+          case 'ProtocolPaused': {
+            walletAddress = event.protocolAdmin;
+            emitSSEEvent('protocol_paused', { protocolAdmin: event.protocolAdmin, ledger: event.ledger, txHash: event.txHash });
+            break;
+          }
+          case 'ProtocolUnpaused': {
+            walletAddress = event.protocolAdmin;
+            emitSSEEvent('protocol_unpaused', { protocolAdmin: event.protocolAdmin, ledger: event.ledger, txHash: event.txHash });
+            break;
+          }
+          case 'Initialized': {
+            walletAddress = event.protocolAdmin;
+            emitSSEEvent('contract_initialized', { token: event.token, protocolAdmin: event.protocolAdmin, ledger: event.ledger, txHash: event.txHash });
+            break;
+          }
+          case 'ContractUpgraded': {
+            walletAddress = event.protocolAdmin;
+            emitSSEEvent('contract_upgraded', { protocolAdmin: event.protocolAdmin, newWasmHash: event.newWasmHash, ledger: event.ledger, txHash: event.txHash });
+            break;
+          }
+        }
 
-    await prisma.transaction.upsert({
-      where: { txHash_eventIndex_createdAt: { txHash: event.txHash, eventIndex, createdAt } },
-      update: {},
-      create: { txHash: event.txHash, eventIndex, walletAddress, volumeUSD: volumeUSD.toString(), type: event.eventName, ledger: event.ledger, rawData: JSON.stringify(event), createdAt },
-    });
-    void invalidateOnTransactionEvent();
+        await prisma.transaction.upsert({
+          where: { txHash_eventIndex_createdAt: { txHash: event.txHash, eventIndex, createdAt } },
+          update: {},
+          create: { txHash: event.txHash, eventIndex, walletAddress, volumeUSD: volumeUSD.toString(), type: event.eventName, ledger: event.ledger, rawData: JSON.stringify(event), createdAt },
+        });
+        void invalidateOnTransactionEvent();
+      },
+    );
   }
 
   getStatus(): { isRunning: boolean; lastProcessedLedger?: number; consecutiveFailures: number; currentBackoffMs: number } {

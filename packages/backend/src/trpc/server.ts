@@ -68,7 +68,6 @@ export async function configureTRPC(server: FastifyInstance) {
     const ctx: TRPCContext = clientStateHash !== undefined 
       ? { stateHash: clientStateHash } 
       : {};
-    const ctx: TRPCContext = clientStateHash ? { stateHash: clientStateHash } : {};
     
     try {
       // Record the query path in the eviction engine so the sketch learns
